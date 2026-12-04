@@ -47,18 +47,23 @@ async def launch(pw) -> BrowserContext:
     호출 전에 ensure_pdf_sticky_settings()를 먼저 실행해 둘 것.
     """
     PROFILE_DIR.mkdir(exist_ok=True)
+    args = [
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--start-maximized",
+        "--disable-blink-features=AutomationControlled",  # 봇 감지 회피
+        "--kiosk-printing",
+    ]
+    # 원격 디버깅 포트는 소스 실행(개발)에서만 연다 — tools/peek.py 화면 확인용.
+    # 배포 exe에서는 닫는다: 같은 PC의 다른 프로그램이 로그인 세션에 붙을 수 있고,
+    # 밖에서 붙었다 떨어지면 다운로드 가로채기가 풀려 PDF 저장이 깨진다(2026-12-04 실제 발생).
+    if not getattr(sys, "frozen", False):
+        args.append("--remote-debugging-port=9222")
     return await pw.chromium.launch_persistent_context(
         user_data_dir=str(PROFILE_DIR),
         headless=False,
         no_viewport=True,
-        args=[
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--start-maximized",
-            "--disable-blink-features=AutomationControlled",  # 봇 감지 회피
-            "--kiosk-printing",
-            "--remote-debugging-port=9222",  # 개발 중 tools/peek.py로 화면 확인용(로컬 전용)
-        ],
+        args=args,
         accept_downloads=True,
     )
 

@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .. import browser as B
+from .. import ersfile
 from .. import hometax as H
 from .. import roster
 from .base import Inputs, PhaseResult
@@ -28,6 +29,18 @@ async def run(ctx, inp: Inputs, emit, stop_check=None) -> PhaseResult:
         res.reason = "홈택스 변환파일 경로가 없거나 파일이 없음"
         log(f"[!] {res.reason}: {inp.hometax_convert_file}")
         return res
+
+    other = ersfile.wrong_kind(inp.hometax_convert_file, "hometax")
+    if other:
+        res.reason = f"원천세 칸에 {other} 파일이 들어 있음: {Path(inp.hometax_convert_file).name}"
+        log(f"[!] {res.reason}")
+        return res
+
+    expected, note = ersfile.companies_for(inp.hometax_convert_file)
+    if note:
+        log(f"[i] (홈택스) {note}")
+    if expected:
+        log(f"[i] (홈택스) 파일 내 업체 {len(expected)}곳: {[c['name'] for c in expected]}")
 
     page = B.find_page(ctx, "hometax.go.kr")
     if page is None:
@@ -54,6 +67,21 @@ async def run(ctx, inp: Inputs, emit, stop_check=None) -> PhaseResult:
         res.reason = f"검증 미완료({status})"
         return res
 
+    # '완료'는 검증이 끝났다는 뜻일 뿐이다 — 오류면 제출하지 않고 멈춘다.
+    if await H.content_check_error(page):
+        res.reason = "내용검증 오류(전자제출 가능한 자료 없음) — 파일 수정 후 다시"
+        log(f"[!] (홈택스) {res.reason}")
+        return res
+    counts = await H.content_check_counts(page)
+    if counts and counts["err"]:
+        # 여러 업체가 든 파일이면 오류 업체만 빠진 채 제출된다 — 일부라도 오류면 제출하지 않는다.
+        res.reason = f"내용검증 오류 업체 {counts['err']}곳 — 제출하지 않음(파일 수정 후 다시)"
+        log(f"[!] (홈택스) {res.reason}")
+        return res
+    if counts and counts["warn"]:
+        log(f"[i] (홈택스) 내용검증 경고·안내 {counts['warn']}곳(오류 아님) — 그대로 제출합니다. "
+            "내용은 홈택스 검증결과의 [내용검증(경고/안내)]에서 볼 수 있습니다.")
+
     if not inp.auto_submit:
         log("[i] (홈택스) 검증 완료. auto_submit=False → 제출은 사람이 직접.")
         res.ok = True
@@ -73,9 +101,18 @@ async def run(ctx, inp: Inputs, emit, stop_check=None) -> PhaseResult:
         try:
             rows = await H.collect_filed_rows(page, since=since, log=log)
             if rows:
-                n = roster.record_ht_rows(rows)
+                n = roster.record_ht_rows(rows, run_id=inp.run_id)
                 log(f"[i] (홈택스) 작업 대장에 {n}건 기록")
                 res.reason += f" (대장 {n}건)"
+            if expected:
+                missing = ersfile.missing_companies(expected, rows)
+                if missing:
+                    names = [c["name"] for c in missing]
+                    log(f"[!] (홈택스) 파일에는 있는데 신고내역에서 확인 안 된 업체: {names}")
+                    res.ok = False
+                    res.reason += f" — 미확인 업체 {len(missing)}곳: {names}"
+                else:
+                    log(f"[v] (홈택스) 파일 내 업체 {len(expected)}곳 모두 신고내역에서 확인")
         except Exception as e:  # noqa: BLE001 — 수집 실패해도 신고 성공엔 영향 없음
             log(f"[!] (홈택스) 대장 수집 실패(신고는 완료됨): {str(e)[:60]}")
     return res

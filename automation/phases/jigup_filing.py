@@ -15,6 +15,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .. import browser as B
+from .. import ersfile
 from .. import hometax as H
 from .base import Inputs, PhaseResult
 
@@ -57,6 +58,11 @@ async def run(ctx, inp: Inputs, emit, stop_check=None) -> PhaseResult:
             return res
         if not f or not Path(f).exists():
             res.reason = f"파일 없음: {f or '(미입력)'} ({label})"
+            log(f"[!] {res.reason}")
+            return res
+        other = ersfile.wrong_kind(f, "jigup")
+        if other:
+            res.reason = f"간이지급명세서 칸에 {other} 파일이 들어 있음: {Path(f).name}"
             log(f"[!] {res.reason}")
             return res
         jobs.append((f, label))

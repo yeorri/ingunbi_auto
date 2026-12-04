@@ -7,6 +7,7 @@ phase는 서로 독립이라 한쪽 실패가 다음 phase를 자동으로 막�
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -23,16 +24,41 @@ SITE_SUB = {"홈택스": "hometax.go.kr", "위택스": "wetax.go.kr"}
 OPEN_ORDER = {"홈택스": 0, "위택스": 1}
 
 
+# 실패하면 전체를 멈추는 신고 단계 (yangdo_auto #20과 같은 규칙)
+FILING_KEYS = {"hometax_filing", "wetax_filing", "jigup_filing"}
+
+
 def ordered_selected(selected_keys: list[str]):
     """선택된 key를 기본 순서(ALL_PHASES)대로 정렬해 phase 모듈 리스트 반환."""
     sel = set(selected_keys)
     return [p for p in ALL_PHASES if p.KEY in sel]
 
 
+# 로그인 판정: 글자 전체가 '로그아웃'인 '보이는' 버튼/링크가 있어야 한다.
+# 본문에 '로그아웃'이 있는지로 보면 안 된다 — 홈택스 로그인 화면에도 안내문
+# "…반드시 [로그아웃]을 하시기 바랍니다"가 있어 로그인 전인데 통과해버린다(2026-12-04 실제 발생).
+_LOGOUT_BTN_JS = """() => [...document.querySelectorAll('a, button, li, span, input')].some(e => {
+    const t = ((e.innerText || e.value || '') + '').replace(/\\s+/g, '');
+    if (!/^\\[?로그아웃\\]?$/.test(t)) return false;
+    const r = e.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+})"""
+
+
+async def _logged_in(page) -> bool:
+    for frame in page.frames:
+        try:
+            if await frame.evaluate(_LOGOUT_BTN_JS):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 async def wait_logins(site_pages: dict, emit: Emit,
                       stop_check: Callable[[], bool] | None = None,
                       timeout: int = 600) -> bool:
-    """필요한 사이트가 '전부' 로그인될 때까지 대기(2초 polling, '로그아웃' 텍스트 감지).
+    """필요한 사이트가 '전부' 로그인될 때까지 대기(2초 polling, 보이는 [로그아웃] 버튼 감지).
 
     이미 로그인된 사이트(세션 유지)는 첫 폴링에서 즉시 통과한다.
     하나라도 로그인 전이면 phase를 시작하지 않는다. 모두 완료 시 True.
@@ -52,11 +78,7 @@ async def wait_logins(site_pages: dict, emit: Emit,
             log("[i] 로그인 대기 중단됨.")
             return False
         for site, page in list(pending.items()):
-            try:
-                body = await page.locator("body").inner_text(timeout=2500)
-            except Exception:
-                body = ""
-            if "로그아웃" in body:
+            if await _logged_in(page):
                 del pending[site]
                 log(f"[v] {site} 로그인 확인")
         if not pending:
@@ -177,6 +199,13 @@ async def run_phases(session: BrowserSession, selected_keys: list[str], inp: Inp
     if inp.output_dir:
         Path(inp.output_dir).mkdir(parents=True, exist_ok=True)
 
+    # 이번 실행 표시 — 신고 단계가 대장에 이 번호를 찍고, 같은 실행의 출력 단계는
+    # 이 번호가 찍힌 업체만 돈다(이번 달 다른 업체까지 출력하지 않도록).
+    inp.run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
+    inp.run_scoped = any(p.KEY in FILING_KEYS for p in phases)
+    if inp.run_scoped:
+        log("[i] 출력 단계는 이번 실행에서 신고한 업체만 처리합니다.")
+
     sites_needed: list[str] = []
     for mod in phases:
         s = getattr(mod, "SITE", None)
@@ -190,6 +219,7 @@ async def run_phases(session: BrowserSession, selected_keys: list[str], inp: Inp
         return results
 
     ctx = session.ctx
+    stopped = False
     for mod in phases:
         if stop_check and stop_check():
             log("[i] 중단됨.")
@@ -205,10 +235,21 @@ async def run_phases(session: BrowserSession, selected_keys: list[str], inp: Inp
         emit("phase", key=mod.KEY, status="ok" if res.ok else "fail")
         tail = (f" / 접수 {res.receipt_no}" if res.receipt_no else "") + \
                (f" / {res.reason}" if res.reason else "")
-        log(f"[v] {mod.LABEL}: {'성공' if res.ok else '실패'}{tail}")
+        log(f"[{'v' if res.ok else '!'}] {mod.LABEL}: {'성공' if res.ok else '실패'}{tail}")
 
-    log("[i] 전체 단계 종료 — 브라우저는 유지됩니다. 다음 업체를 입력하고 다시 시작하세요.")
-    emit("done", results=results)
+        # 신고가 실패하면 뒤의 신고·출력을 하지 않는다 — 계속 가면 한쪽 세금만 접수된 상태가
+        # 남거나, 신고가 안 된 건의 납부서를 찾느라 헛돈다. 출력 단계 실패는 계속 진행한다.
+        if mod.KEY in FILING_KEYS and not res.ok:
+            stopped = True
+            log(f"[!] 신고 단계 실패 — 이후 단계를 모두 멈춥니다. 원인을 고친 뒤 다시 시작하세요.")
+            done = [r.label for r in results if r.key in FILING_KEYS and r.ok]
+            if done:
+                log(f"[!] 이미 제출된 신고: {done} — 금액이 바뀌면 이쪽도 다시 신고해야 합니다.")
+            break
+
+    if not stopped:
+        log("[i] 전체 단계 종료 — 브라우저는 유지됩니다. 다음 업체를 입력하고 다시 시작하세요.")
+    emit("done", results=results, stopped=stopped)
     return results
 
 

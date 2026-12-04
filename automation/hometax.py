@@ -96,19 +96,26 @@ _FIND_BTN_JS = """(text) => {
 }"""
 
 
-async def click_button_text(page, text: str, log=print) -> bool:
+async def click_button_text(page, text: str, log=print, js: bool = False) -> bool:
     """모든 frame에서 버튼형 요소(a/button/input)만 골라 텍스트 정확 일치 클릭.
 
     홈택스 화면엔 같은 문구가 제목/안내문에도 흔해서 get_by_text().first가 버튼이
     아닌 요소에 걸리는 사고가 반복됨(파일 업로드/확인/제출하기 3회 라이브 확인)
     → 버튼 클릭은 반드시 이 함수를 쓴다.
-    탐색은 frame당 JS 1회(빠름), 클릭은 검증된 Playwright click 유지.
+    탐색은 frame당 JS 1회. 클릭은 기본이 Playwright click이고, js=True면 찾은 요소를 JS로
+    바로 누른다. Playwright click은 꾸밈 요소에 가려진 버튼을 스크롤하며 재시도해 화면이
+    흔들린다 — 신고내역 조회 창의 [당일]·[조회]·[다음]에만 js=True를 쓴다(제출 버튼은 기존 방식).
     """
     for frame in page.frames:
         try:
             idx = await frame.evaluate(_FIND_BTN_JS, text)
             if idx is not None and idx >= 0:
-                await frame.locator(_BTN_SELECTOR).nth(idx).click(timeout=6000)
+                if js:
+                    await frame.evaluate(
+                        "(i) => document.querySelectorAll("
+                        "'a, button, input[type=button], input[type=submit]')[i].click()", idx)
+                else:
+                    await frame.locator(_BTN_SELECTOR).nth(idx).click(timeout=6000)
                 return True
         except Exception:
             continue
@@ -350,15 +357,19 @@ async def verify_and_wait(page, log=print, timeout: int = 150, file_password: st
         return "시간초과"
     await handle_prev_record_modal(page, log)
     await fill_file_password(page, file_password, log)
+    # 검증이 시작될 시간을 준다. 이 대기가 없으면 검증 전 화면을 보고 바로 '완료'로
+    # 오판할 수 있다(양도세에서 실제 발생, yangdo #6).
+    await page.wait_for_timeout(2500)
 
-    # '검증 중입니다' 오버레이가 사라지면 완료. (제출하러 가기 버튼은 검증중에도 존재하므로 기준 X)
+    # '검증 중입니다' 오버레이가 사라지고 결과 영역이 보이면 완료.
+    # '제출하러 가기' 버튼은 검증 전에도 화면에 있어 완료 신호로 쓰지 않는다.
     for sec in range(0, timeout, 2):
         try:
             body = await page.locator("body").inner_text(timeout=3000)
         except Exception:
             body = ""
         validating = "검증 중입니다" in body or "검증중입니다" in body
-        if not validating and ("내용검증" in body or "제출하러 가기" in body):
+        if not validating and "내용검증" in body:
             # 오버레이 없음 + 결과 영역 존재 = 완료
             log(f"[v] (홈택스) 검증 완료 ({sec}s)")
             return "완료"
@@ -368,32 +379,87 @@ async def verify_and_wait(page, log=print, timeout: int = 150, file_password: st
     return "시간초과"
 
 
-async def _click_modal_confirm(page, must_contain: str, log=print) -> bool:
-    """텍스트에 must_contain이 든 보이는 WebSquare 모달의 '확인'을 클릭."""
+async def _click_modal_confirm(page, must_contain: str, log=print,
+                               timeout: float = 0.0) -> bool:
+    """텍스트에 must_contain이 든 보이는 WebSquare 모달의 '확인'을 클릭 (양도세에서 검증).
+
+    프레임당 JS 한 번으로 찾아 누른다. Playwright click()은 홈택스가 버튼 위에 덮어둔 꾸밈
+    요소 때문에 '가려졌다'고 보고 스크롤하며 재시도해 화면이 위아래로 흔들린다.
+    timeout: 모달이 늦게 뜰 수 있는 곳에서만 그 시간까지 다시 찾는다. 0이면 한 번만 본다
+    (뜨지 않을 수도 있는 모달이나, 호출측이 이미 반복하는 곳).
+    """
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + timeout
+    while True:
+        if await _try_click_modal_confirm(page, must_contain):
+            log(f"[i] (홈택스) 모달 '확인' ({must_contain})")
+            await page.wait_for_timeout(400)
+            return True
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(0.3)
+
+
+async def _try_click_modal_confirm(page, must_contain: str, label: str = "확인") -> bool:
+    """must_contain 문구가 든 보이는 모달에서 label 버튼을 1회 탐색·클릭."""
     for frame in page.frames:
         try:
-            wins = frame.locator(".w2window")
-            for i in range(await wins.count()):
-                win = wins.nth(i)
-                if not await win.is_visible():
-                    continue
-                txt = await win.inner_text()
-                if must_contain and must_contain not in txt:
-                    continue
-                btns = win.locator("a, button, input[type=button], input[type=submit]")
-                for b in range(await btns.count()):
-                    el = btns.nth(b)
-                    if not await el.is_visible():
-                        continue
-                    t = (await el.inner_text()).strip() or (await el.get_attribute("value") or "")
-                    if t.strip() == "확인":
-                        await el.click()
-                        log(f"[i] (홈택스) 모달 '확인' ({must_contain})")
-                        await page.wait_for_timeout(1000)
-                        return True
+            clicked = await frame.evaluate("""([mustContain, label]) => {
+                const vis = el => { const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0; };
+                for (const win of document.querySelectorAll('.w2window')) {
+                    if (!vis(win)) continue;
+                    const txt = win.innerText || '';
+                    if (mustContain && !txt.includes(mustContain)) continue;
+                    for (const el of win.querySelectorAll(
+                            'a, button, input[type=button], input[type=submit]')) {
+                        if (!vis(el)) continue;
+                        const t = ((el.innerText || el.value || '') + '').trim();
+                        if (t === label) { el.click(); return true; }
+                    }
+                }
+                return false;
+            }""", [must_contain, label])
         except Exception:
             continue
+        if clicked:
+            return True
     return False
+
+
+async def content_check_error(page) -> bool:
+    """검증 결과가 '전자제출 불가'(전부 오류)인가. 오류 화면에만 나오는 문구로 판정한다.
+
+    verify_and_wait의 '완료'는 검증이 끝났다는 뜻일 뿐, 오류여도 '완료'가 뜬다.
+    ⚠ '내용검증오류'로 비교하면 안 된다 — 공백을 지우면 정상 화면의 결과표('내용검증' 제목 +
+    '오류납세자수' 행)가 붙어서 모든 신고가 오류로 걸린다(yangdo #20).
+    """
+    try:
+        body = "".join((await page.locator("body").inner_text(timeout=3000)).split())
+    except Exception:
+        return False
+    return "전자제출이가능한자료가존재하지않습니다" in body or "오류내용확인후다시변환" in body
+
+
+async def content_check_counts(page) -> dict | None:
+    """검증결과내역의 '오류납세자수(확인납세자수)' 칸(예: 0(1))을 읽는다.
+
+    반환 {err, warn}. err는 내용검증 오류 업체 수, warn은 오류는 아니지만 확인이 필요한
+    경고·안내 업체 수. 칸을 못 찾으면 None.
+    """
+    try:
+        return await page.evaluate("""() => {
+            const vis = el => { const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0; };
+            for (const a of document.querySelectorAll('a, span, td')) {
+                if (!vis(a)) continue;
+                const m = ((a.innerText || '') + '').trim().match(/^(\\d+)\\((\\d+)\\)$/);
+                if (m) return {err: +m[1], warn: +m[2]};
+            }
+            return null;
+        }""")
+    except Exception:
+        return None
 
 
 async def _receipt_visible(page) -> bool:
@@ -438,6 +504,16 @@ async def submit_filing(page, log=print) -> bool:
     except Exception as e:
         log(f"[!] (홈택스) '제출하러 가기' 실패: {str(e)[:80]}")
         return False
+    # 경고·안내(오류 아님)가 있으면 알림이 떠 제출 화면으로 넘어가지 않는다.
+    # [확인]=경고내역 보기 / [취소]=그대로 제출 → [취소] (양도세에서 검증된 처리)
+    for _ in range(10):
+        if await _try_click_modal_confirm(page, "경고/안내", label="취소"):
+            log("[i] (홈택스) 경고·안내 알림 — [취소]로 그대로 제출 진행")
+            await page.wait_for_timeout(2000)
+            break
+        if await button_visible(page, BTN_SUBMIT):
+            break
+        await page.wait_for_timeout(300)
     try:
         await page.get_by_text(BTN_SUBMIT, exact=True).first.click(timeout=8000)
     except Exception as e:
@@ -458,8 +534,10 @@ async def submit_filing(page, log=print) -> bool:
     # 마지막으로 접수증 등장 대기(늦게 뜨는 경우). 닫지 않고 그대로 둔다(다음 phase가 리셋).
     if await _wait_receipt_modal(page, log, timeout=10):
         return True
-    log("[!] (홈택스) 제출됨(추정) 그러나 접수증 모달 미확인 — 화면 확인 필요")
-    return True
+    # 예전엔 여기서도 성공으로 돌려줬다. 실제로 제출이 안 된 경우까지 성공이 되면 뒤 단계가
+    # 그대로 돌기 때문에 실패로 처리하고, 신고 실패 규칙에 따라 전체를 멈춘다(yangdo #6).
+    log("[!] (홈택스) 접수증 미확인 — 제출 실패로 처리합니다(홈택스 신고내역에서 접수 여부 확인 필요)")
+    return False
 
 
 # ─────────────────── 간이지급명세서 제출 (경로·화면 라이브 확인됨) ───────────────────
@@ -971,14 +1049,14 @@ async def query_inquiry(page, biz_no: str, log=print) -> bool:
     if not await _fill_inquiry_bizno(page, biz_no, log):
         return False
     await page.wait_for_timeout(400)
-    if not await click_button_text(page, "조회", log):
+    if not await click_button_text(page, "조회", log, js=True):
         try:
             await page.get_by_role("button", name="조회").first.click(timeout=5000)
         except Exception as e:
             log(f"[!] (홈택스) 조회 클릭 실패: {str(e)[:60]}")
             return False
     await page.wait_for_timeout(2500)
-    await _click_modal_confirm(page, must_contain="완료", log=log)
+    await _click_modal_confirm(page, must_contain="완료", log=log, timeout=4.0)
     await page.wait_for_timeout(1000)
     return True
 
@@ -1012,16 +1090,16 @@ async def collect_filed_rows(page, since: str = "", log=print) -> list[dict]:
     """
     if not await navigate_to_inquiry(page, log):
         return []
-    await click_button_text(page, "당일", log)
+    await click_button_text(page, "당일", log, js=True)
     await page.wait_for_timeout(800)
-    if not await click_button_text(page, "조회", log):
+    if not await click_button_text(page, "조회", log, js=True):
         try:
             await page.get_by_role("button", name="조회").first.click(timeout=5000)
         except Exception as e:
             log(f"[!] (홈택스) 수집 조회 실패: {str(e)[:60]}")
             return []
     await page.wait_for_timeout(2500)
-    await _click_modal_confirm(page, must_contain="완료", log=log)
+    await _click_modal_confirm(page, must_contain="완료", log=log, timeout=4.0)
     await page.wait_for_timeout(800)
 
     collected: dict[str, dict] = {}
@@ -1040,7 +1118,7 @@ async def collect_filed_rows(page, since: str = "", log=print) -> list[dict]:
             if rows:
                 break
         # 다음 페이지로 — 새 행이 더 안 나오면 종료
-        if not await click_button_text(page, "다음", log):
+        if not await click_button_text(page, "다음", log, js=True):
             break
         await page.wait_for_timeout(1500)
         if added == 0 and _page_no > 0:
@@ -1054,70 +1132,174 @@ async def collect_filed_rows(page, since: str = "", log=print) -> list[dict]:
     return rows
 
 
-async def open_receipt_docs(ctx, page, biz_no: str, log=print) -> bool:
-    """사업자번호 조회 → 접수번호 링크 클릭(접수증/신고서/공개여부 창들 오픈)."""
+async def open_receipt_docs(ctx, page, biz_no: str, log=print, receipt: str = "") -> bool:
+    """사업자번호 조회 → 접수번호 링크 클릭(접수증/신고서/공개여부 창들 오픈).
+
+    receipt(대장에 적힌 접수번호)를 주면 그 링크를 누르고, 없으면 맨 위 행의 링크를 누른다.
+    """
     if not await query_inquiry(page, biz_no, log):
         return False
-    try:
-        await page.get_by_text(RECEIPT_NO_RE).first.click(timeout=6000)
-    except Exception as e:
-        log(f"[!] (홈택스) 접수번호 링크 클릭 실패: {str(e)[:60]}")
-        return False
-    await page.wait_for_timeout(4000)
+    clicked = False
+    if receipt:
+        try:
+            await page.get_by_text(receipt, exact=True).first.click(timeout=4000)
+            clicked = True
+        except Exception:
+            log(f"  [i] (홈택스) 접수번호 {receipt} 링크를 못 찾아 맨 위 행으로 출력")
+    if not clicked:
+        try:
+            await page.get_by_text(RECEIPT_NO_RE).first.click(timeout=6000)
+        except Exception as e:
+            log(f"[!] (홈택스) 접수번호 링크 클릭 실패: {str(e)[:60]}")
+            return False
+    await page.wait_for_timeout(1500)
     log("[v] (홈택스) 접수번호 링크 클릭 — 접수증/신고서 창 열림")
     return True
 
 
-async def set_disclosure(ctx, disclose: bool = True, log=print) -> bool:
-    """'신고서 보기 개인정보 공개여부' 팝업: 공개/비공개 선택 + 적용 (자식 frame 순회)."""
-    target = "개인정보 공개" if disclose else "개인정보 비공개"
-    for p in list(ctx.pages):
-        try:
-            b = await p.locator("body").inner_text(timeout=2000)
-        except Exception:
-            continue
-        if "공개여부" not in b and "개인정보가 공개된" not in b:
-            continue
-        for frame in p.frames:
-            try:
-                lab = frame.get_by_text(target, exact=True).first
-                if await lab.count() and await lab.is_visible():
-                    await lab.click(timeout=3000)
-            except Exception:
-                pass
-            try:
-                aply = frame.get_by_text("적용", exact=True).first
-                if await aply.count() and await aply.is_visible():
-                    await aply.click(timeout=3000)
-                    log(f"[i] (홈택스) 개인정보 {('공개' if disclose else '비공개')} 적용")
-                    return True
-            except Exception:
-                pass
-    return False
+async def wait_page(ctx, pred, timeout: float = 15.0, interval: float = 0.4):
+    """조건(pred, 동기·비동기 모두 가능)에 맞는 page가 나타날 때까지 폴링. 없으면 None.
 
-
-async def _clipreport_scope(window):
-    """window 또는 그 자식 frame 중 m_reportHashMap을 가진 scope 반환."""
-    try:
-        if await window.evaluate("() => !!window.m_reportHashMap"):
-            return window
-    except Exception:
-        pass
-    for frame in window.frames:
-        try:
-            if await frame.evaluate("() => !!window.m_reportHashMap"):
-                return frame
-        except Exception:
-            continue
-    return None
-
-
-async def _clipreport_print(scope, target, log=print, save: bool = True) -> bool:
-    """clipreport 인쇄 → (save=True) PDF 저장 / (save=False) 기본 프린터로 출력.
-
-    데이터 로드 → printWindowView() → (인쇄방식 레이어가 뜨면 change 발화로 PDF DOM 초기화
-    + mRe_printExportInfo) → save면 fill_and_save. 레이어 없으면(접수증) printWindowView가 곧 인쇄.
+    창을 한 번만 찾으면 느린 PC·네트워크에서 아직 안 뜬 창을 놓친다(양도세에서 실제 발생).
     """
+    import inspect
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + timeout
+    while True:
+        for p in list(ctx.pages):
+            try:
+                r = pred(p)
+                if inspect.isawaitable(r):
+                    r = await r
+                if r:
+                    return p
+            except Exception:
+                continue
+        if loop.time() >= deadline:
+            return None
+        await asyncio.sleep(interval)
+
+
+async def set_disclosure(ctx, disclose: bool = True, log=print) -> bool:
+    """'신고서 보기 개인정보 공개여부' 팝업: 공개/비공개 선택 + [적용] (양도세에서 검증).
+
+    라벨을 Playwright로 클릭하는 원본 방식을 그대로 쓴다 — 라디오를 JS로 조작하면
+    [적용] 참조가 틀어져 실패했다(양도세 #11). 팝업이 늦게 뜰 수 있어 12초까지 다시 찾는다.
+    놓치면 서류가 주민번호 가림 상태로 저장된다.
+    """
+    target = "개인정보 공개" if disclose else "개인정보 비공개"
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + 12.0
+    while True:
+        for p in list(ctx.pages):
+            try:
+                b = await p.locator("body").inner_text(timeout=2000)
+            except Exception:
+                continue
+            if "공개여부" not in b and "개인정보가 공개된" not in b:
+                continue
+            for frame in p.frames:
+                try:
+                    lab = frame.get_by_text(target, exact=True).first
+                    if await lab.count() and await lab.is_visible():
+                        await lab.click(timeout=3000)
+                except Exception:
+                    pass
+                try:
+                    aply = frame.get_by_text("적용", exact=True).first
+                    if await aply.count() and await aply.is_visible():
+                        await aply.click(timeout=3000)
+                        log(f"[i] (홈택스) 개인정보 {('공개' if disclose else '비공개')} 적용")
+                        return True
+                except Exception:
+                    pass
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(0.5)
+
+
+async def _clipreport_scope(window, timeout: float = 12.0):
+    """window 또는 그 자식 frame 중 m_reportHashMap을 가진 scope 반환.
+
+    뷰어 스크립트가 늦게 초기화될 수 있어 등장할 때까지 폴링한다.
+    """
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + timeout
+    while True:
+        try:
+            if await window.evaluate("() => !!window.m_reportHashMap"):
+                return window
+        except Exception:
+            pass
+        for frame in window.frames:
+            try:
+                if await frame.evaluate("() => !!window.m_reportHashMap"):
+                    return frame
+            except Exception:
+                continue
+        if loop.time() >= deadline:
+            return None
+        await asyncio.sleep(0.4)
+
+
+async def _clipreport_save_pdf(page, scope, target, log=print) -> bool:
+    """clipreport 리포트를 pdfDownLoad()로 내려받아 target에 저장 (양도세에서 라이브 검증).
+
+    Windows 저장창이 없어 빠르고, 다른 프로그램을 쓰는 중에도 포커스를 뺏지 않는다.
+    신고서 뷰어는 저장 버튼이 UI에 숨겨져 있을 뿐 pdfDownLoad는 살아 있다.
+    """
+    try:
+        await scope.wait_for_function(_CLIPREPORT_LOADED, timeout=30000)
+    except Exception:
+        log("  [!] (홈택스) clipreport 데이터 로드 대기 시간초과(계속)")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # 로드 신호가 이전 리포트 것일 수 있어 짧게 안정화. 없으면 다운로드가 시작되지 않는 경우가 있다.
+    await scope.wait_for_timeout(700)
+    try:
+        for attempt in (1, 2):
+            try:
+                async with page.expect_download(timeout=25000) as dl:
+                    r = await scope.evaluate("""() => {
+                        const m = window.m_reportHashMap; if(!m) return 'no-map';
+                        const k = Object.keys(m)[0]; if(!k) return 'no-key';
+                        try { m[k].pdfDownLoad(); return 'ok'; }
+                        catch(e) { return 'ERR ' + e.message; }
+                    }""")
+                    if r != "ok":
+                        log(f"  [!] (홈택스) pdfDownLoad 호출 실패: {r}")
+                        return False
+                break
+            except Exception:
+                if attempt == 2:
+                    raise
+                await scope.wait_for_timeout(1500)
+        d = await dl.value
+        await d.save_as(str(target))
+    except Exception as e:
+        log(f"  [!] (홈택스) PDF 다운로드 실패: {str(e)[:80]}")
+        return False
+    try:
+        if target.read_bytes()[:4] != b"%PDF":
+            log(f"  [!] (홈택스) 받은 파일이 PDF가 아님: {target.name}")
+            return False
+    except Exception:
+        return False
+    return True
+
+
+async def _clipreport_print(scope, target, log=print, save: bool = True, page=None) -> bool:
+    """clipreport를 PDF 저장(save=True) 또는 기본 프린터로 출력(save=False).
+
+    page를 주면 PDF 저장은 다운로드 방식을 먼저 쓰고, 실패할 때만 아래 인쇄 경로로 넘어간다.
+    인쇄 경로: 데이터 로드 → printWindowView() → (인쇄방식 레이어가 뜨면 change 발화 +
+    mRe_printExportInfo) → save면 fill_and_save.
+    """
+    if save and page is not None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target = pdf_save.prepare_target(target, log)
+        if await _clipreport_save_pdf(page, scope, target, log):
+            return True
+        log("  [i] (홈택스) 다운로드 저장 실패 — 인쇄 방식으로 저장합니다")
     try:
         await scope.wait_for_function(_CLIPREPORT_LOADED, timeout=30000)
     except Exception:
@@ -1170,16 +1352,19 @@ async def print_documents(ctx, page, pdf_dir, label: str, disclose: bool = True,
     save = (output_mode == "pdf")
     result = {"saved": [], "failed": []}
 
-    await set_disclosure(ctx, disclose, log)
-    await page.wait_for_timeout(1500)
+    if not await set_disclosure(ctx, disclose, log):
+        log("[!] (홈택스) 개인정보 공개여부 미적용 — 서류가 가림 상태로 저장될 수 있습니다(확인 필요)")
+    await page.wait_for_timeout(1200)
 
-    # 접수증 (clipreport.do 최상위 창)
-    report = next((p for p in ctx.pages if "clipreport" in (p.url or "")), None)
+    # 접수증 (clipreport.do 최상위 창) — 늦게 뜰 수 있어 15초까지 기다린다
+    report = await wait_page(ctx, lambda p: "clipreport" in (p.url or ""), timeout=15)
+    if report is None:
+        log("[!] (홈택스) 접수증 창이 뜨지 않음")
+        result["failed"].append("[접수증]")
     if report:
-        await report.wait_for_timeout(1500)
         sc = await _clipreport_scope(report)
         tgt = pdf_dir / pdf_save.doc_name("접수증", [], include_name, label)
-        if sc and await _clipreport_print(sc, tgt, log, save=save):
+        if sc and await _clipreport_print(sc, tgt, log, save=save, page=report):
             result["saved"].append(tgt.name)
             log(f"[v] (홈택스) 접수증 {'저장' if save else '출력'}: {tgt.name}")
         else:
@@ -1192,34 +1377,25 @@ async def print_documents(ctx, page, pdf_dir, label: str, disclose: bool = True,
 
     # 신고서 보기 뷰어 — 원천세(라이브 확인): 좌측 '신고서 목록'(체크박스) + 우측 뷰어에
     # 기본 신고서(원천징수이행상황신고서)가 이미 표시된 상태. 표시된 리포트를 바로 인쇄한다.
-    viewer = None
-    for p in ctx.pages:
-        try:
-            if "신고서 목록" in await p.locator("body").inner_text(timeout=2000):
-                viewer = p
-                break
-        except Exception:
-            continue
+    # ⚠ '신고서 목록' 문구만으로 창을 고르면 안 된다. 2026-10 홈택스가 본 화면 표에도
+    #   '제출한 신고서 목록을…' 설명을 넣어 본 화면이 먼저 걸렸다(양도세 #18).
+    #   → 본 화면은 제외하고, 신고서 항목이 실제로 보이는 창만 뷰어로 인정한다.
+    async def _is_viewer(p):
+        if p is page:
+            return False
+        if "신고서 목록" not in await p.locator("body").inner_text(timeout=2000):
+            return False
+        return bool(await _report_items(p))
+
+    viewer = await wait_page(ctx, _is_viewer, timeout=20)
     if viewer is None:
-        log("[!] (홈택스) 신고서 보기 뷰어 없음")
+        log("[!] (홈택스) 신고서 보기 창을 20초 안에 못 찾음")
+        result["failed"].append("[신고서 뷰어 없음]")
         return result
 
-    items = []
-    for frame in viewer.frames:
-        try:
-            els = frame.locator("a, li, label")
-            for i in range(min(await els.count(), 100)):
-                el = els.nth(i)
-                if await el.is_visible():
-                    t = " ".join((await el.inner_text()).split())
-                    if ("신고서" in t or "명세서" in t or "계산서" in t) and len(t) < 60 \
-                            and t not in items:
-                        items.append(t)
-        except Exception:
-            continue
-    log(f"[i] (홈택스) 신고서 목록: {items or '(탐지 실패 — 표시된 신고서만 저장)'}")
+    items = await _report_items(viewer)
+    log(f"[i] (홈택스) 신고서 목록: {items}")
 
-    await viewer.wait_for_timeout(1500)
     sc = await _clipreport_scope(viewer)
     if sc is None:
         log("[!] (홈택스) 신고서 뷰어 clipreport 미탐지")
@@ -1228,7 +1404,7 @@ async def print_documents(ctx, page, pdf_dir, label: str, disclose: bool = True,
     it = items[0] if items else "원천세"
     fname = pdf_save.doc_name("신고서", [it], include_name, label)
     tgt = pdf_dir / fname
-    if await _clipreport_print(sc, tgt, log, save=save):
+    if await _clipreport_print(sc, tgt, log, save=save, page=viewer):
         result["saved"].append(fname)
         log(f"[v] (홈택스) 신고서 {'저장' if save else '출력'}: {fname}")
     else:
@@ -1242,6 +1418,49 @@ async def print_documents(ctx, page, pdf_dir, label: str, disclose: bool = True,
     except Exception:
         pass
     return result
+
+
+# 신고서 뷰어 목록 항목: 보이는 a/li/label 중 신고서·명세서·계산서가 든 짧은 텍스트(라이브 확인)
+_REPORT_LIST_JS = """() => {
+    const vis = el => { const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0; };
+    const out = [];
+    for (const el of document.querySelectorAll('a, li, label')) {
+        if (!vis(el)) continue;
+        const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+        if ((t.includes('신고서') || t.includes('명세서') || t.includes('계산서'))
+                && t.length < 60 && !out.includes(t)) out.push(t);
+    }
+    return out;
+}"""
+
+
+async def _report_items(window) -> list:
+    """창의 모든 프레임에서 신고서 목록 항목을 모은다(프레임당 JS 1회)."""
+    items: list = []
+    for frame in window.frames:
+        try:
+            found = await frame.evaluate(_REPORT_LIST_JS)
+        except Exception:
+            continue
+        for t in found:
+            if t not in items:
+                items.append(t)
+    return items
+
+
+async def close_extra_pages(ctx, keep: list, log=print) -> None:
+    """출력 후 남은 홈택스 팝업 창(접수증·뷰어·공개여부 등)을 닫는다 — 다음 업체 때 옛 창을 잡지 않게.
+
+    홈택스 주소의 창만 닫는다(위택스 탭이나 사용자가 연 다른 탭은 건드리지 않음).
+    """
+    for p in list(ctx.pages):
+        if p in keep or "hometax.go.kr" not in (p.url or ""):
+            continue
+        try:
+            await p.close()
+        except Exception:
+            pass
 
 
 async def _click_text_in_frames(window, text: str) -> bool:
@@ -1352,13 +1571,12 @@ async def print_napbu(ctx, page, pdf_dir, label: str = "", output_mode: str = "p
                 win = None
             if win is None:
                 # 새 창 없음 → '납부세액이 없습니다.' 알림인지 확인
-                if await _click_modal_confirm(page, must_contain="납부세액", log=log):
+                if await _click_modal_confirm(page, must_contain="납부세액", log=log, timeout=4.0):
                     log(f"[i] (홈택스) 납부서({tag or k + 1}) 납부세액 없음 — 건너뜀")
                     continue
                 log(f"[!] (홈택스) 납부서({tag or k + 1}) 출력 반응 없음")
                 result["failed"].append(f"납부서{k + 1}")
                 continue
-            await win.wait_for_timeout(1500)
             sc = await _clipreport_scope(win)
             # 납부기한: ①사용자 입력(형식 그대로 파일명에 사용 — 표기 취향 존중)
             #           ②납부서 화면 텍스트 추출 ③과세기간 다음달 10일 계산 (②③은 YY.MM.DD)
@@ -1378,7 +1596,7 @@ async def print_napbu(ctx, page, pdf_dir, label: str = "", output_mode: str = "p
             # (소득구분은 납부서가 여러 종일 때만 붙임 — 파일명 충돌 방지)
             extras = ["원천세", due] + ([tag] if len(btns) > 1 else [])
             tgt = pdf_dir / pdf_save.doc_name("납부서", extras, include_name, label)
-            if sc and await _clipreport_print(sc, tgt, log, save=save):
+            if sc and await _clipreport_print(sc, tgt, log, save=save, page=win):
                 result["saved"].append(tgt.name)
                 log(f"[v] (홈택스) 납부서 {'저장' if save else '출력'}: {tgt.name}")
             else:

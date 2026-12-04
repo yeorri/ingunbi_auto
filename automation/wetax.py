@@ -331,12 +331,16 @@ async def search_by_name(page, name: str, log=print) -> int:
     return int(m.group(1)) if m else -1
 
 
-async def _open_popover_for_row(page, name: str, filed_date: str, log=print) -> bool:
-    """납세자명(+신고일자) 행의 발급출력 아이콘 클릭 → 팝오버.
+async def _open_popover_for_row(page, name: str, filed_date: str, log=print,
+                                amount: str = "") -> bool:
+    """대상 행의 발급출력 아이콘 클릭 → 팝오버.
 
-    신고일자까지 일치하는 행 우선, 없으면(수기 등록 등으로 날짜가 다르면)
-    이름이 일치하는 행 중 가장 최근 신고일자 행으로 폴백.
+    name 있음(납세자명 검색): 이름 들어간 행 중 신고일자 일치 행, 없으면 가장 최근 행으로 폴백.
+    name 없음(사업자번호 검색): 신고일자가 일치해야 하고, 세액(amount)을 알면 금액 열도
+    일치해야 한다 — 상호 맞추기로 붙인 사업자번호가 본점/지점처럼 다른 업체일 수 있어서,
+    둘 다 안 맞으면 고르지 않고 실패(→ 호출부가 납세자명 검색으로 폴백).
     """
+    amt = "".join(c for c in (amount or "") if c.isdigit()).lstrip("0")
     ok = False
     for frame in page.frames:
         try:
@@ -346,56 +350,106 @@ async def _open_popover_for_row(page, name: str, filed_date: str, log=print) -> 
                 const cand = [];
                 for (const row of document.querySelectorAll('tr')) {
                     const t = (row.innerText || '');
-                    if (!t.includes(arg.name)) continue;
+                    const dm = t.match(/20\\d\\d-\\d\\d-\\d\\d/);
+                    // 이름이 없으면(사업자번호로 이미 좁힌 결과) 날짜 있는 데이터 행 전부가 후보
+                    if (arg.name ? !t.includes(arg.name) : !dm) continue;
                     const els = [...row.querySelectorAll('a, button')].filter(vis);
                     if (!els.length) continue;
-                    const dm = t.match(/20\\d\\d-\\d\\d-\\d\\d/);
-                    cand.push({ el: els[els.length - 1], date: dm ? dm[0] : '' });
+                    const plain = t.replace(/,/g, '');
+                    const amtOk = !!arg.amt &&
+                        new RegExp('(^|\\\\D)' + arg.amt + '(\\\\D|$)').test(plain);
+                    cand.push({ el: els[els.length - 1], date: dm ? dm[0] : '', amtOk });
                 }
                 if (!cand.length) return false;
-                let pick = arg.date ? cand.find(c => c.date === arg.date) : null;
-                if (!pick)   // 날짜 불일치 → 가장 최근 신고일자 행으로 폴백
-                    pick = cand.sort((a, b) => (b.date || '').localeCompare(a.date || ''))[0];
+                let pick = null;
+                if (!arg.name) {
+                    let pool = cand.filter(c => c.date === arg.date);
+                    if (arg.amt) pool = pool.filter(c => c.amtOk);
+                    if (!pool.length) return false;
+                    pick = pool[0];
+                } else {
+                    const same = arg.date ? cand.filter(c => c.date === arg.date) : [];
+                    pick = same.find(c => c.amtOk) || same[0] || null;
+                    if (!pick)   // 날짜 불일치 → 가장 최근 신고일자 행으로 폴백
+                        pick = cand.sort((a, b) => (b.date || '').localeCompare(a.date || ''))[0];
+                }
                 pick.el.click();
                 return true;
-            }""", {"name": name, "date": filed_date}))
+            }""", {"name": name, "date": filed_date, "amt": amt}))
             if ok:
                 break
         except Exception:
             continue
     if not ok:
-        log(f"[!] (위택스) '{name}' 행을 못 찾음")
+        what = f"'{name}'" if name else f"신고일자 {filed_date}" + (f"·금액 {amt}" if amt else "")
+        log(f"[!] (위택스) {what} 행을 못 찾음")
     else:
         await page.wait_for_timeout(1000)
     return ok
 
 
 async def print_napbu_for(ctx, page, pdf_dir, wt_name: str, filed_date: str,
-                          fname: str, output_mode: str = "pdf", log=print) -> str:
+                          fname: str, output_mode: str = "pdf", log=print,
+                          biz_no: str = "", amount: str = "") -> str:
     """대장 항목 1건의 위택스 납부서 출력. 반환: "done" | "none" | ""(실패).
 
-    신고내역 → 납세자명 검색 → (이름+신고일자) 행 팝오버 → [납부서] 없으면 0원/미생성.
+    신고내역 → 사업자번호(없으면 납세자명) 검색 → 신고일자 행 팝오버 → [납부서] 없으면 0원/미생성.
+    """
+    return await print_report_for(ctx, page, pdf_dir, wt_name, filed_date, fname,
+                                  "납부서", output_mode, log, biz_no=biz_no, amount=amount)
+
+
+async def _find_row(page, wt_name: str, biz_no: str, filed_date: str, log,
+                    amount: str = "") -> int:
+    """신고내역에서 대상 행 팝오버 열기. 반환 1=열림, 0=검색 결과 없음, -1=실패.
+
+    사업자번호가 있으면 그걸로 검색(상호 표기 차이에 강함) → 신고일자(+세액) 일치 행.
+    사업자번호가 없거나 그걸로 맞는 행이 안 나오면 납세자명 검색으로 폴백.
+    """
+    digits = "".join(c for c in (biz_no or "") if c.isdigit())
+    if len(digits) == 10:
+        n = await search_by_bizno(page, digits, log)
+        if n > 0 and await _open_popover_for_row(page, "", filed_date, log, amount=amount):
+            return 1
+        log(f"[i] (위택스) 사업자번호로 맞는 행 없음 — 납세자명 '{wt_name}'으로 다시 검색")
+        if not await open_inquiry(page, log):
+            return -1
+    if not wt_name:
+        return 0
+    n = await search_by_name(page, wt_name, log)
+    if n <= 0:
+        return n
+    return 1 if await _open_popover_for_row(page, wt_name, filed_date, log, amount=amount) else -1
+
+
+async def print_report_for(ctx, page, pdf_dir, wt_name: str, filed_date: str, fname: str,
+                           kind: str, output_mode: str = "pdf", log=print,
+                           biz_no: str = "", amount: str = "") -> str:
+    """대장 항목 1건의 위택스 서류(kind = 신고서|납부서) 출력. 반환 "done" | "none" | ""(실패).
+
+    팝오버에 [납부서]가 없으면 세액 0원·가상계좌 미생성이라 "none", [신고서]가 없으면 실패다.
     """
     from pathlib import Path
     if not await open_inquiry(page, log):
         return ""
-    n = await search_by_name(page, wt_name, log)
-    if n == 0:
+    found = await _find_row(page, wt_name, biz_no, filed_date, log, amount=amount)
+    if found == 0:
         log(f"[i] (위택스) '{wt_name}' 검색 결과 없음 — 건너뜀")
-        return "none"
-    if n < 0:
+        return "none" if kind == "납부서" else ""
+    if found < 0:
         return ""
-    if not await _open_popover_for_row(page, wt_name, filed_date, log):
+    if not await button_visible(page, kind):
+        if kind == "납부서":
+            log(f"[i] (위택스) '{wt_name}' 납부서 없음(0원/가상계좌 미생성) — 건너뜀")
+            return "none"
+        log(f"[!] (위택스) '{wt_name}' 팝오버에 [{kind}] 버튼 없음")
         return ""
-    if not await button_visible(page, "납부서"):
-        log(f"[i] (위택스) '{wt_name}' 납부서 없음(0원/가상계좌 미생성) — 건너뜀")
-        return "none"
     try:
         async with ctx.expect_page(timeout=12000) as info:
-            if not await click_button_text(page, "납부서", log):
-                raise RuntimeError("납부서 버튼 클릭 실패")
+            if not await click_button_text(page, kind, log):
+                raise RuntimeError(f"{kind} 버튼 클릭 실패")
         oz = await info.value
-        await oz.wait_for_timeout(2500)
+        await _oz_ready(oz)
         ok = await _oz_print(oz, Path(pdf_dir) / fname, log, save=(output_mode == "pdf"))
         try:
             await oz.close()
@@ -403,7 +457,7 @@ async def print_napbu_for(ctx, page, pdf_dir, wt_name: str, filed_date: str,
             pass
         return "done" if ok else ""
     except Exception as e:
-        log(f"[!] (위택스) '{wt_name}' 납부서 실패: {str(e)[:70]}")
+        log(f"[!] (위택스) '{wt_name}' {kind} 실패: {str(e)[:70]}")
         return ""
 
 
@@ -468,19 +522,110 @@ async def _click_text_js(scope, text: str) -> bool:
     }""", text)
 
 
+async def _oz_ready(oz) -> None:
+    """OZ 뷰어 문서 로드 대기. 버튼 등장은 저장·인쇄 경로가 각자 폴링한다."""
+    try:
+        await oz.wait_for_load_state("domcontentloaded", timeout=15000)
+    except Exception:
+        pass
+
+
+async def _oz_save_pdf(oz, target, log=print) -> bool:
+    """OZ 뷰어 내보내기로 PDF를 내려받아 target에 저장 (양도세에서 라이브 검증).
+
+    Windows 저장창이 없어 빠르고, 다른 프로그램을 쓰는 중에도 포커스를 뺏지 않는다.
+    저장 아이콘 → 내보내기 창 파일형식을 PDF로(기본값은 .ozd) → [확인] → 브라우저 다운로드.
+    """
+    from pathlib import Path as _P
+    target = _P(target)
+    # 툴바 아이콘엔 텍스트가 없어 클래스로 찾고, 뷰어 로딩이 느릴 수 있어 폴링한다.
+    try:
+        await oz.wait_for_function(
+            "() => !!document.querySelector('input.btnSAVEAS, .btnSAVEAS')", timeout=20000)
+    except Exception:
+        log("  [!] (위택스) OZ 저장 아이콘이 20초 안에 나타나지 않음")
+        return False
+    await oz.evaluate("() => document.querySelector('input.btnSAVEAS, .btnSAVEAS').click()")
+    try:
+        await oz.wait_for_function(
+            "() => !!document.querySelector('#oztab_exportdlg_filetype')", timeout=8000)
+    except Exception:
+        log("  [!] (위택스) OZ 내보내기 창 미등장")
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target = pdf_save.prepare_target(target, log)
+    try:
+        async with oz.expect_download(timeout=60000) as dl:
+            r = await oz.evaluate("""() => {
+                const s = document.querySelector('#oztab_exportdlg_filetype');
+                if (!s) return 'no-select';
+                const o = [...s.options].find(x => /pdf/i.test(x.value + x.text));
+                if (!o) return 'no-pdf-option';
+                s.value = o.value;
+                s.dispatchEvent(new Event('change', {bubbles: true}));
+                const vis = el => { const b = el.getBoundingClientRect();
+                    return b.width > 0 && b.height > 0; };
+                for (const b of document.querySelectorAll('button, a, input[type=button]')) {
+                    if (!vis(b)) continue;
+                    const t = ((b.innerText || b.value || '') + '').trim();
+                    if (t === '확인' || t === 'OK') { b.click(); return 'ok'; }
+                }
+                return 'no-confirm';
+            }""")
+            if r != "ok":
+                log(f"  [!] (위택스) OZ 내보내기 실패: {r}")
+                return False
+        d = await dl.value
+        await d.save_as(str(target))
+    except Exception as e:
+        log(f"  [!] (위택스) PDF 다운로드 실패: {str(e)[:80]}")
+        return False
+    try:
+        if target.read_bytes()[:4] != b"%PDF":
+            log(f"  [!] (위택스) 받은 파일이 PDF가 아님: {target.name}")
+            return False
+    except Exception:
+        return False
+    return True
+
+
 async def _oz_print(oz, target, log=print, save: bool = True) -> bool:
-    """OZ 뷰어: [인쇄] → 인쇄옵션 [확인] → (save면) Microsoft Print to PDF 저장."""
-    await oz.wait_for_timeout(1500)
-    if not await _click_text_js(oz, "인쇄"):
+    """OZ 뷰어에서 PDF 저장 또는 인쇄.
+
+    PDF 저장은 다운로드 방식을 먼저 쓰고, 실패할 때와 인쇄 모드만
+    [인쇄] → 인쇄옵션 [확인] → (save면) Microsoft Print to PDF 경로를 쓴다.
+    """
+    if save:
+        if await _oz_save_pdf(oz, target, log):
+            return True
+        log("  [i] (위택스) 다운로드 저장 실패 — 인쇄 방식으로 저장합니다")
+    clicked = False
+    for _ in range(34):   # 최대 ~10초
+        if await _click_text_js(oz, "인쇄"):
+            clicked = True
+            break
+        clicked = await oz.evaluate("""() => {
+            const el = document.querySelector(
+                'input.btnPRINT, .btnPRINT, input[class*="PRINT"], input[class*="print"]');
+            if (!el) return false;
+            el.click(); return true;
+        }""")
+        if clicked:
+            break
+        await oz.wait_for_timeout(300)
+    if not clicked:
         log("  [!] (위택스) OZ 인쇄 버튼 못 찾음")
         return False
-    await oz.wait_for_timeout(1500)
-    await _click_text_js(oz, "확인")   # OZ 인쇄옵션 창의 확인 → 실제 인쇄
+    for _ in range(17):   # 인쇄옵션 창 [확인] 등장 폴링 (최대 ~5초)
+        if await _click_text_js(oz, "확인"):
+            break
+        await oz.wait_for_timeout(300)
     if not save:
         await oz.wait_for_timeout(2500)
         return True
     from pathlib import Path as _P
     _P(target).parent.mkdir(parents=True, exist_ok=True)
+    target = pdf_save.prepare_target(target, log)
     # 저장 다이얼로그 내부 진행 로그는 사용자에게 불필요 → log=None (실패 사유는 err로 받음)
     ok, err = await asyncio.to_thread(pdf_save.fill_and_save, target, 25.0, None)
     if not ok:
@@ -534,7 +679,7 @@ async def _print_reports(ctx, page, pdf_dir, biz_no: str, name: str, kinds: list
                 if not await click_button_text(page, kind, log):
                     raise RuntimeError(f"'{kind}' 버튼 클릭 실패")
             oz = await info.value
-            await oz.wait_for_timeout(2500)
+            await _oz_ready(oz)
             tgt = pdf_dir / fname
             if await _oz_print(oz, tgt, log, save=save):
                 result["saved"].append(fname)

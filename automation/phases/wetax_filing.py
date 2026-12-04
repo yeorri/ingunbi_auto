@@ -4,7 +4,6 @@
 
 건당 흐름(화면 라이브 확인): 회계파일신고(B070101M31) → 파일 주입 + 파일비밀번호
 → [파일변환하기] → JS 확인창 자동수락 → M32 '정상 신고 내역 N건' → [제출하기].
-(기본 순서상 첫 번째 — 지방세 납부서 가상계좌가 늦게 떠서 먼저 돌리는 게 유리.)
 """
 from __future__ import annotations
 
@@ -12,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .. import browser as B
+from .. import ersfile
 from .. import roster
 from .. import wetax as W
 from .base import Inputs, PhaseResult
@@ -34,6 +34,17 @@ def expand_files(raw: str) -> list[str]:
     return out
 
 
+def _log_bizno_match(run_id: str, log) -> None:
+    """방금 기록한 위택스 업체 중 사업자번호를 못 붙인 곳을 알린다(출력 때 이름으로 찾음)."""
+    no_biz = [e["wt"].get("wt_name", "") for e in roster.load_ledger().values()
+              if run_id and e.get("run") == run_id and e.get("wt", {}).get("filed_at")
+              and not e.get("bizno")]
+    if no_biz:
+        log(f"[i] (위택스) 사업자번호 매칭 안 됨(출력 때 납세자명으로 찾음): {no_biz}")
+    else:
+        log("[v] (위택스) 모든 업체에 사업자번호 매칭됨")
+
+
 async def _file_one(page, file_path: str, inp: Inputs, log) -> tuple[bool, str]:
     """특별징수 파일 1건 신고. (성공여부, 사유)."""
     if not await W.navigate_to_filing(page, log):
@@ -51,8 +62,13 @@ async def _file_one(page, file_path: str, inp: Inputs, log) -> tuple[bool, str]:
     ok = await W.submit_filing(page, log)
     if ok and rows:
         # 방금 신고한 업체 명단을 작업 대장에 기록 → 납부서 출력이 이 명단을 순회
-        n = roster.record_wt_rows(rows, datetime.now().strftime("%Y-%m-%d"))
+        # 위택스 화면은 사업자번호를 가리므로 원천세 평문 명단·같은 실행의 홈택스 명단과
+        # 상호를 맞춰 사업자번호를 붙인다 → 출력 때 사업자번호로 조회.
+        hints, _ = ersfile.companies_for(inp.hometax_convert_file)
+        n = roster.record_wt_rows(rows, datetime.now().strftime("%Y-%m-%d"),
+                                  run_id=inp.run_id, hints=hints)
         log(f"[i] (위택스) 작업 대장에 {n}건 기록")
+        _log_bizno_match(inp.run_id, log)
     return ok, ("제출 완료" if ok else "제출 실패")
 
 
@@ -64,6 +80,11 @@ async def run(ctx, inp: Inputs, emit, stop_check=None) -> PhaseResult:
     missing = [f for f in files if not Path(f).exists()]
     if not files or missing:
         res.reason = f"위택스 파일 없음: {missing or '(미입력)'}"
+        log(f"[!] {res.reason}")
+        return res
+    wrong = [f for f in files if ersfile.wrong_kind(f, "wetax")]
+    if wrong:
+        res.reason = f"위택스 칸에 다른 종류 파일이 들어 있음: {[Path(f).name for f in wrong]}"
         log(f"[!] {res.reason}")
         return res
     if not inp.file_password:

@@ -54,26 +54,16 @@ async def run(ctx, inp: Inputs, emit, stop_check=None) -> PhaseResult:
         log(f"[!] {res.reason}")
         return res
 
-    # 이번 달 대장에서 미출력분 검색 — 없으면 지난달 대장도 확인
-    # (월말 신고 → 다음 달 초 출력하는 경우 대비)
-    ym = roster.current_ym()
-    entries = roster.load_ledger(ym)
-
-    def _pending(ent):
-        return [(k, e) for k, e in ent.items()
-                if e.get("wt", {}).get("filed_at") and not e["wt"].get("napbu")]
-
-    pending = _pending(entries)
-    if not pending:
-        ym = roster.prev_ym()
-        entries = roster.load_ledger(ym)
-        pending = _pending(entries)
-        if pending:
-            log(f"[i] (위택스) 지난달({ym}) 대장의 미출력분 {len(pending)}건 발견")
+    # 신고와 같이 실행했으면 이번 실행 신고분만, 출력만 하면 대장 미출력분 전체
+    # (이번 달에 없으면 지난달 — 월말 신고 → 다음 달 초 출력 대비)
+    ym, entries, pending = roster.pending("wt", "napbu", run_id=inp.scope())
+    if pending and not inp.run_scoped and ym != roster.current_ym():
+        log(f"[i] (위택스) 지난달({ym}) 대장의 미출력분 {len(pending)}건 발견")
 
     if not pending:
         res.ok = True
-        res.reason = "대장에 출력 대상 없음(모두 완료 또는 위택스 신고 기록 없음)"
+        res.reason = ("이번 실행에서 위택스 신고된 업체 없음" if inp.run_scoped
+                      else "대장에 출력 대상 없음(모두 완료 또는 위택스 신고 기록 없음)")
         log(f"[i] {res.reason}")
         return res
 
@@ -83,7 +73,8 @@ async def run(ctx, inp: Inputs, emit, stop_check=None) -> PhaseResult:
         return res
     await page.bring_to_front()
 
-    log(f"[i] (위택스) 납부서 출력 대상 {len(pending)}곳 (대장 기준, 미출력분만)")
+    scope = "이번 실행 신고분" if inp.run_scoped else f"{ym} 대장 미출력분"
+    log(f"[i] (위택스) 납부서 출력 대상 {len(pending)}곳 ({scope})")
     due = (inp.napbu_due or "").strip()
     done = skipped = failed = 0
     for i, (key, e) in enumerate(pending, 1):
@@ -105,7 +96,9 @@ async def run(ctx, inp: Inputs, emit, stop_check=None) -> PhaseResult:
         fname = pdf_save.doc_name("납부서", ["지방세", due], inp.include_name, name)
         outcome = await W.print_napbu_for(
             ctx, page, _company_dir(out_base, name), wt_name,
-            wt.get("filed_at", ""), fname, output_mode=inp.output_mode, log=log)
+            wt.get("filed_at", ""), fname, output_mode=inp.output_mode, log=log,
+            biz_no=e.get("bizno") or roster.guess_bizno(wt_name, entries),
+            amount=wt.get("amount", ""))
         if outcome:
             wt["napbu"] = outcome
             entries[key] = e

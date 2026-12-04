@@ -148,8 +148,59 @@ def _find_client(clients: list[dict], *, bizno="", wt_name="") -> dict | None:
     return None
 
 
-def record_ht_rows(rows: list[dict], ym: str | None = None) -> int:
-    """홈택스 신고내역 수집 결과를 대장에 기입. rows: {name,bizno,at,taxym,receipt}."""
+_CORP_MARKS = ("주식회사", "유한회사", "유한책임회사", "합자회사", "합명회사",
+               "사단법인", "재단법인", "(주)", "㈜", "(유)", "(사)", "(재)")
+
+
+def _norm_name(s: str) -> str:
+    """상호 비교용 — 법인 표기·공백·기호를 뗀다. '(주)가나 다라' → '가나다라'."""
+    s = (s or "").strip()
+    for m in _CORP_MARKS:
+        s = s.replace(m, "")
+    return re.sub(r"[\s\W_]+", "", s)
+
+
+def match_bizno(wt_name: str, candidates: list[dict]) -> dict | None:
+    """위택스 납세자명 → 후보(name, bizno) 중 같은 업체 1곳. 애매하면 None.
+
+    위택스 신고 화면은 사업자번호를 가려서 보여주므로, 같은 날 홈택스에서 수집한 명단·
+    평문 명단·명부의 상호와 이름을 맞춰 사업자번호를 붙인다. 이름이 같거나 한쪽이 다른 쪽을
+    포함(4자 이상)하면 같은 업체로 본다. 두 곳 이상 걸리면 틀릴 수 있어 붙이지 않는다.
+    """
+    key = _norm_name(wt_name)
+    if len(key) < 2:
+        return None
+    by_bizno: dict[str, dict] = {}
+    for c in candidates:
+        b = _norm_bizno(c.get("bizno", ""))
+        if b and b not in by_bizno:
+            by_bizno[b] = c
+    exact = [c for c in by_bizno.values() if _norm_name(c.get("name", "")) == key]
+    if len(exact) == 1:
+        return exact[0]
+    if exact:
+        return None
+    part = []
+    for c in by_bizno.values():
+        n = _norm_name(c.get("name", ""))
+        if len(n) >= 4 and len(key) >= 4 and (n in key or key in n):
+            part.append(c)
+    return part[0] if len(part) == 1 else None
+
+
+def guess_bizno(wt_name: str, entries: dict) -> str:
+    """사업자번호 없이 기록된 위택스 줄 → 대장의 홈택스 업체·명부와 상호를 맞춰 추정('' = 못 찾음)."""
+    cands = [{"name": e.get("name", ""), "bizno": e.get("bizno", "")}
+             for e in entries.values() if e.get("bizno")] + load_clients()
+    c = match_bizno(wt_name, cands)
+    return _norm_bizno((c or {}).get("bizno", ""))
+
+
+def record_ht_rows(rows: list[dict], ym: str | None = None, run_id: str = "") -> int:
+    """홈택스 신고내역 수집 결과를 대장에 기입. rows: {name,bizno,at,taxym,receipt}.
+
+    run_id: 이번 실행 표시 — 같은 실행의 출력 단계가 이 업체들만 돌게 한다.
+    """
     entries = load_ledger(ym)
     clients = load_clients()
     n = 0
@@ -165,9 +216,30 @@ def record_ht_rows(rows: list[dict], ym: str | None = None) -> int:
         e["ht"].setdefault("napbu", "")
         e["ht"].update({"filed_at": r.get("at", ""), "taxym": r.get("taxym", ""),
                         "receipt": r.get("receipt", "")})
+        if run_id:
+            e["run"] = run_id
         n += 1
     save_ledger(entries, ym)
     return n
+
+
+def pending(side: str, field: str, need_bizno: bool = False, run_id: str = ""):
+    """대장에서 side('ht'|'wt')는 신고됐고 field('napbu'|'docs')는 비어 있는 항목.
+
+    run_id가 있으면 그 실행에서 신고한 업체만(이번 달 대장). 없으면 대장 전체 미출력분 —
+    이번 달에 없으면 지난달 대장을 본다(월말 신고 → 다음 달 초 출력).
+    반환: (ym, entries, [(key, entry), ...]).
+    """
+    months = (current_ym(),) if run_id else (current_ym(), prev_ym())
+    for ym in months:
+        entries = load_ledger(ym)
+        items = [(k, e) for k, e in entries.items()
+                 if e.get(side, {}).get("filed_at") and not e[side].get(field)
+                 and (e.get("bizno") or not need_bizno)
+                 and (not run_id or e.get("run") == run_id)]
+        if items:
+            return ym, entries, items
+    return current_ym(), load_ledger(), []
 
 
 def add_manual(clients_sel: list[dict], *, ht: bool, wt: bool,
@@ -194,25 +266,43 @@ def add_manual(clients_sel: list[dict], *, ht: bool, wt: bool,
     return n
 
 
-def record_wt_rows(rows: list[dict], filed_at: str, ym: str | None = None) -> int:
-    """위택스 '정상 신고 내역' 수집 결과를 대장에 기입. rows: {name,taxym,amount}."""
+def record_wt_rows(rows: list[dict], filed_at: str, ym: str | None = None,
+                   run_id: str = "", hints: list[dict] | None = None) -> int:
+    """위택스 '정상 신고 내역' 수집 결과를 대장에 기입. rows: {name,taxym,amount}.
+
+    사업자번호 찾기 순서: 명부(대표자명·상호 정확일치) → 이름 맞추기(match_bizno) 후보 =
+    hints(평문 명단 등) + 대장에 이미 있는 홈택스 업체(같은 실행 우선) + 명부.
+    찾으면 홈택스 줄과 같은 줄(사업자번호 키)에 합쳐지고, 출력은 사업자번호로 조회한다.
+    """
     entries = load_ledger(ym)
     clients = load_clients()
+    in_run = [{"name": e.get("name", ""), "bizno": e.get("bizno", "")}
+              for e in entries.values() if run_id and e.get("run") == run_id and e.get("bizno")]
+    others = [{"name": e.get("name", ""), "bizno": e.get("bizno", "")}
+              for e in entries.values() if e.get("bizno")]
     n = 0
     for r in rows:
         wt_name = (r.get("name") or "").strip()
         if not wt_name:
             continue
         c = _find_client(clients, wt_name=wt_name)
-        key = (c or {}).get("bizno") or f"wt:{wt_name}"
+        if not (c and c.get("bizno")):
+            # 같은 실행 명단에서 먼저 찾고, 애매하거나 없으면 범위를 넓힌다
+            c = (match_bizno(wt_name, in_run + list(hints or []))
+                 or match_bizno(wt_name, in_run + list(hints or []) + others + clients)
+                 or c)
+        bizno = _norm_bizno((c or {}).get("bizno", ""))
+        key = bizno or f"wt:{wt_name}"
         e = entries.get(key)
         if e is None:
-            e = _blank_entry((c or {}).get("name", wt_name), (c or {}).get("bizno", ""),
-                             (c or {}).get("ceo", wt_name))
+            e = _blank_entry((c or {}).get("name") or wt_name, bizno,
+                             (c or {}).get("ceo") or wt_name)
             entries[key] = e
         e["wt"].setdefault("napbu", "")
         e["wt"].update({"filed_at": filed_at, "taxym": r.get("taxym", ""),
                         "amount": r.get("amount", ""), "wt_name": wt_name})
+        if run_id:
+            e["run"] = run_id
         n += 1
     save_ledger(entries, ym)
     return n

@@ -28,6 +28,14 @@ class Inputs:
     disclose_personal_info: bool = True # 서류 출력 시 개인정보 공개 여부(디폴트 공개)
     include_name: bool = False          # 서류 파일명에 업체명 포함
     napbu_wait_sec: int = 180           # 위택스 납부서 출력 전 가상계좌 생성 대기(초)
+    # 실행 번호(파이프라인이 채움). 신고 단계가 같이 선택된 실행이면 run_scoped=True →
+    # 출력 단계는 이번 실행에서 신고한 업체만 돈다. 출력만 하는 실행은 대장 미출력분 전체.
+    run_id: str = ""
+    run_scoped: bool = False
+
+    def scope(self) -> str:
+        """roster.pending에 넘길 run_id ('' = 대장 전체)."""
+        return self.run_id if self.run_scoped else ""
 
 
 @dataclass

@@ -40,9 +40,11 @@ from tkinter import filedialog, messagebox, ttk
 import browser_setup
 import updater
 from automation import ALL_PHASES, BrowserSession, Inputs, run_phases
-from automation import roster
+from automation import ersfile, roster
 from automation.browser import app_data_dir
 from automation.hometax import JIGUP_TYPES
+
+ERSDATA_DIR = r"C:\ERSDATA"   # 세무사랑 전자신고 파일 저장 폴더
 
 # 사용자 설정(파일 비밀번호 등) — 개발: 프로젝트 폴더 / 배포: %LOCALAPPDATA%\IngunbiAuto
 SETTINGS_PATH = app_data_dir() / "settings.json"
@@ -230,8 +232,8 @@ class App:
     def __init__(self, root: tk.Tk):
         self.root = root
         root.title("인건비 신고 자동화 (원천세·간이지급명세서)")
-        root.geometry("1140x940")
-        root.minsize(1000, 760)
+        root.geometry("1480x940")   # 왼쪽 '파일 속 업체' 패널(약 345px) 포함
+        root.minsize(1280, 760)
         root.configure(bg=BG)
 
         style = ttk.Style()
@@ -241,6 +243,10 @@ class App:
             pass
         style.configure("Vertical.TScrollbar", background=TRACK, troughcolor=BG,
                         bordercolor=BG, arrowcolor=MUTE, relief="flat")
+        style.configure("Comp.Treeview", font=(FONT, 9), rowheight=26,
+                        background="#FFFFFF", fieldbackground="#FFFFFF", bordercolor=BORDER)
+        style.configure("Comp.Treeview.Heading", font=(FONT, 9, "bold"),
+                        background="#F1F5F9", foreground=INK, relief="flat")
 
         self.events: queue.Queue = queue.Queue()
         # 브라우저 세션: GUI 수명 동안 유지되는 전용 이벤트 루프 스레드에서 관리 —
@@ -308,6 +314,132 @@ class App:
         threading.Thread(target=self.session_loop.run_forever, daemon=True).start()
         self.session = BrowserSession()
 
+    def _name_label(self) -> str:
+        """단건 출력의 파일명·폴더 이름. 업체명이 비면 사업자번호로 구분해 서로 덮어쓰지 않게 한다."""
+        biz = "".join(c for c in self.var_bizno.get() if c.isdigit())
+        return self.var_name.get().strip() or biz or "업체"
+
+    def _load_today_files(self):
+        """ERSDATA에서 오늘 만든 변환파일로 칸을 채운다. 제출은 [시작]을 눌러야 진행된다."""
+        if self._busy:
+            messagebox.showinfo("실행 중", "진행 중에는 파일을 바꿀 수 없습니다.")
+            return
+        if not Path(ERSDATA_DIR).is_dir():
+            self._append_log(f"[!] {ERSDATA_DIR} 폴더가 없습니다.")
+            return
+        found = ersfile.find_today_files(ERSDATA_DIR)
+        self._ht_previewed = ""
+
+        # 후보가 1개일 때만 채운다. 여러 개면 어느 묶음인지 짐작하면 안 되고,
+        # 이전 파일이 칸에 남아 있으면 그대로 제출될 수 있으므로 비운다.
+        for var, label, files in ((self.var_wt_file, "위택스", found["wetax"]),
+                                  (self.var_ht_file, "홈택스 원천세", found["hometax"])):
+            if len(files) == 1:
+                var.set(str(files[0]))
+                self._append_log(f"[i] {label}: {files[0].name}")
+            else:
+                var.set("")
+                why = f"오늘 파일이 {len(files)}개라 직접 골라주세요" if files else "오늘 만든 파일 없음"
+                self._append_log(f"[!] {label}: {why}")
+
+        for r in self._jigup_rows[1:]:
+            r["frame"].destroy()
+        del self._jigup_rows[1:]
+        self._jigup_rows[0]["type"].set("")
+        self._jigup_rows[0]["file"].set("")
+        for i, f in enumerate(found["jigup"]):
+            if i:
+                self._add_jigup_row()
+            self._jigup_rows[i]["file"].set(str(f))
+        if found["jigup"]:
+            self._append_log(f"[i] 간이지급명세서 {len(found['jigup'])}개: "
+                             f"{[f.name for f in found['jigup']]} — 종류를 골라주세요")
+        else:
+            self._append_log("[!] 간이지급명세서: 오늘 만든 파일 없음")
+        self._refresh_validation()
+
+    def _build_company_panel(self, parent):
+        """왼쪽 '파일 속 업체' 패널 — 원천세 파일을 고르면 자동으로 채워진다."""
+        wrap = tk.Frame(parent, bg=BG, width=345)
+        wrap.pack(side="left", fill="y", padx=(20, 0), pady=(12, 0))
+        wrap.pack_propagate(False)
+        c = tk.Frame(wrap, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        c.pack(fill="both", expand=True)
+        head = tk.Frame(c, bg=CARD)
+        head.pack(fill="x", padx=14, pady=(11, 2))
+        tk.Label(head, text="원천세 파일 속 업체", bg=CARD, fg=INK,
+                 font=(FONT, 11, "bold")).pack(side="left")
+        self._comp_count = tk.StringVar()
+        tk.Label(head, textvariable=self._comp_count, bg=CARD, fg=ACCENT,
+                 font=(FONT, 11, "bold")).pack(side="left", padx=(6, 0))
+        self._comp_sub = tk.StringVar()
+        tk.Label(c, textvariable=self._comp_sub, bg=CARD, fg=MUTE, font=(FONT, 8),
+                 wraplength=310, justify="left").pack(anchor="w", padx=14, pady=(0, 6))
+
+        tw = tk.Frame(c, bg=CARD)
+        tw.pack(fill="both", expand=True, padx=(12, 6), pady=(0, 12))
+        tv = ttk.Treeview(tw, columns=("name", "bizno", "due"), show="headings",
+                          style="Comp.Treeview", selectmode="none")
+        for col, title, width, anchor in (("name", "상호", 136, "w"),
+                                          ("bizno", "사업자번호", 96, "center"),
+                                          ("due", "납부기한", 68, "center")):
+            tv.heading(col, text=title)
+            tv.column(col, width=width, minwidth=40, anchor=anchor, stretch=(col == "name"))
+        sb = ttk.Scrollbar(tw, orient="vertical", command=tv.yview)
+        tv.configure(yscrollcommand=sb.set)
+        tv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self._comp_tv = tv
+        self._fill_company_panel("")
+
+    def _fill_company_panel(self, path: str):
+        """패널 내용 갱신. 평문 .01이 없으면 이유만 표시(위택스·간이 파일은 암호화라 못 읽음)."""
+        tv = self._comp_tv
+        tv.delete(*tv.get_children())
+        if not path or not Path(path).is_file():
+            self._comp_count.set("")
+            self._comp_sub.set("홈택스 원천세 변환파일을 고르면 들어 있는 업체가 여기 표시됩니다.")
+            return
+        rows, note = ersfile.companies_for(path)
+        if not rows:
+            self._comp_count.set("")
+            self._comp_sub.set(note or "평문 원천세 파일(.01)이 없어 업체를 읽을 수 없습니다. "
+                                       "신고 후 [명부·대장]에서 확인하세요.")
+            return
+        self._comp_count.set(f"{len(rows)}곳")
+        due = ersfile.common_due(rows)
+        self._comp_sub.set(f"{Path(path).name}"
+                           + (f"  ·  납부기한 {due[:4]}-{due[4:6]}-{due[6:8]}" if due else
+                              "  ·  납부기한이 업체마다 다름"))
+        for r in rows:
+            d = r["due"]
+            tv.insert("", "end", values=(r["name"], self._fmt_bizno(r["bizno"]),
+                                         f"{d[4:6]}-{d[6:8]}" if len(d) == 8 and d.isdigit() else d))
+
+    def _preview_ht_file(self):
+        """원천세 파일을 고르면 왼쪽 패널을 채우고, 평문본 명단·납부기한을 로그에 남긴다."""
+        path = self.var_ht_file.get().strip()
+        self._fill_company_panel(path)
+        if path == getattr(self, "_ht_previewed", "") or not Path(path).is_file():
+            return
+        self._ht_previewed = path
+        rows, note = ersfile.companies_for(path)
+        if note:
+            self._append_log(f"[i] {note}")
+        if rows:
+            self._append_log(f"[i] 원천세 파일 내 업체 {len(rows)}곳: "
+                             f"{[r['name'] for r in rows]}")
+            due = ersfile.common_due(rows)
+            if due:
+                self.var_napbu_due.set(ersfile.format_due_like(due, self.var_napbu_due.get()))
+                self._append_log(f"[i] 납부기한 자동 입력: {self.var_napbu_due.get()}")
+            else:
+                self._append_log("[!] 파일 내 납부기한이 업체별로 달라 자동 입력하지 않았습니다 "
+                                 "— 납부기한 칸을 확인하세요.")
+        elif not note:
+            self._append_log("[i] 평문 원천세 파일이 없어 업체 명단은 신고 후에 확인합니다. "
+                             "납부기한 칸은 이전 값 그대로이니 확인하세요.")
+
     # ── 거래처 명부 · 작업 대장 창 ──
     @staticmethod
     def _fmt_bizno(b: str) -> str:
@@ -325,7 +457,7 @@ class App:
         win = tk.Toplevel(self.root)
         self._roster_win = win
         win.title("거래처 명부 · 작업 대장")
-        win.geometry("1000x680")
+        win.geometry("1060x680")
         win.configure(bg=BG)
 
         # ── 명부 (담당 거래처 — 엑셀/CSV 가져오기) ──
@@ -417,14 +549,18 @@ class App:
                  font=(FONT, 11, "bold")).pack(anchor="w", padx=14, pady=(2, 2))
         bar2 = tk.Frame(win, bg=BG)
         bar2.pack(fill="x", padx=14)
-        lv = ttk.Treeview(win, columns=("name", "bizno", "ht", "wt", "htn", "wtn"),
+        lv = ttk.Treeview(win, columns=("name", "bizno", "ht", "wt", "htn", "wtn", "htd", "wtd"),
                           show="headings", height=14)
-        for c, t, w in (("name", "업체명", 260), ("bizno", "사업자번호", 130),
-                        ("ht", "원천세 신고", 130), ("wt", "지방세 신고", 110),
-                        ("htn", "홈택스 납부서", 110), ("wtn", "위택스 납부서", 110)):
+        for c, t, w in (("name", "업체명", 210), ("bizno", "사업자번호", 105),
+                        ("ht", "원천세 신고", 120), ("wt", "지방세 신고", 90),
+                        ("htn", "홈택스 납부서", 90), ("wtn", "위택스 납부서", 90),
+                        ("htd", "홈택스 접수증·신고서", 120), ("wtd", "위택스 신고서", 90)):
             lv.heading(c, text=t)
             lv.column(c, width=w, anchor="w")
         MARK = {"done": "✓ 출력됨", "none": "— 없음", "skip": "건너뜀", "": "미출력"}
+
+        def mark(side: dict, field: str) -> str:
+            return MARK.get(side.get(field, ""), "미출력") if side.get("filed_at") else "-"
 
         def refresh_ledger():
             lv.delete(*lv.get_children())
@@ -435,8 +571,7 @@ class App:
                     e.get("name", ""), self._fmt_bizno(e.get("bizno", "")),
                     ("✓ " + str(ht.get("filed_at", ""))[:16]) if ht.get("filed_at") else "-",
                     ("✓ " + str(wt.get("filed_at", ""))[:10]) if wt.get("filed_at") else "-",
-                    (MARK.get(ht.get("napbu", ""), "미출력") if ht.get("filed_at") else "-"),
-                    (MARK.get(wt.get("napbu", ""), "미출력") if wt.get("filed_at") else "-"),
+                    mark(ht, "napbu"), mark(wt, "napbu"), mark(ht, "docs"), mark(wt, "docs"),
                 ))
 
         def clear_print_marks():
@@ -447,8 +582,10 @@ class App:
             entries = roster.load_ledger()
             for key in sel:
                 if key in entries:
-                    entries[key].setdefault("ht", {})["napbu"] = ""
-                    entries[key].setdefault("wt", {})["napbu"] = ""
+                    for side in ("ht", "wt"):
+                        s = entries[key].setdefault(side, {})
+                        s["napbu"] = ""
+                        s["docs"] = ""
             roster.save_ledger(entries)
             refresh_ledger()
 
@@ -462,8 +599,9 @@ class App:
                 if key in entries:
                     for side in ("ht", "wt"):
                         s = entries[key].setdefault(side, {})
-                        if s.get("filed_at") and not s.get("napbu"):
-                            s["napbu"] = "skip"
+                        for field in ("napbu", "docs"):
+                            if s.get("filed_at") and not s.get(field):
+                                s[field] = "skip"
             roster.save_ledger(entries)
             refresh_ledger()
 
@@ -473,7 +611,7 @@ class App:
                 width=200, height=30, font=(FONT, 9, "bold")).pack(side="left", padx=6)
         RButton(bar2, "선택행 건너뛰기", skip_rows, kind="mini", bg=BG,
                 width=120, height=30, font=(FONT, 9, "bold")).pack(side="left")
-        tk.Label(bar2, text="신고하면 자동 기입되고, 납부서 출력 단계는 '미출력' 행만 처리합니다",
+        tk.Label(bar2, text="신고하면 자동 기입되고, 출력 단계(④~⑦)는 '미출력' 칸만 처리합니다",
                  bg=BG, fg=MUTE, font=(FONT, 8)).pack(side="left", padx=8)
         lv.pack(fill="both", expand=True, padx=14, pady=(4, 14))
 
@@ -510,6 +648,8 @@ class App:
         self.start_btn.pack(side="left")
         RButton(footer, "■  중단", self._stop_clicked, kind="ghost", bg=BG, width=110).pack(side="left", padx=8)
         RButton(footer, "명부·대장", self._open_roster, kind="ghost", bg=BG, width=110).pack(side="left")
+        RButton(footer, "오늘 파일 불러오기", self._load_today_files, kind="ghost", bg=BG,
+                width=160).pack(side="left", padx=(8, 0))
         self.status_var = tk.StringVar(value="대기 중")
         tk.Label(footer, textvariable=self.status_var, bg=BG, fg=MUTE,
                  font=(FONT, 9)).pack(side="right", pady=4)
@@ -535,9 +675,12 @@ class App:
         self.log_text.tag_config("info", foreground="#7DD3FC")
         self.log_text.tag_config("accent", foreground="#A5B4FC")
 
+        # 왼쪽 — 원천세 파일 속 업체 (입력칸보다 먼저 만들어야 파일 칸 trace가 패널을 찾는다)
+        self._build_company_panel(self.root)
+
         # 중앙 — 스크롤 영역
         scroll = tk.Frame(self.root, bg=BG)
-        scroll.pack(fill="both", expand=True, side="top")
+        scroll.pack(fill="both", expand=True, side="left")
         canvas = tk.Canvas(scroll, bg=BG, highlightthickness=0)
         vsb = ttk.Scrollbar(scroll, orient="vertical", command=canvas.yview)
         body = tk.Frame(canvas, bg=BG)
@@ -634,7 +777,7 @@ class App:
                          show=("●" if secret else ""))
             e.grid(row=0, column=col, sticky="ew", ipady=5)
 
-        _pair_label(0, "업체명(상호)", "파일명 포함 시 필수")
+        _pair_label(0, "업체명 (선택)", "접수증·단건 파일명용")
         _pair_entry(1, self.var_name)
         _pair_label(2, "사업자등록번호", "조회용 10자리 (- 없이)")
         _pair_entry(3, self.var_bizno)
@@ -652,6 +795,7 @@ class App:
             pass
         self.var_napbu_due.set(s.get("napbu_due", ""))
         self._field(form, "홈택스 원천세 변환파일", self.var_ht_file, pick="file")
+        self.var_ht_file.trace_add("write", lambda *a: self._preview_ht_file())
         self._field(form, "위택스 특별징수 파일", self.var_wt_file, pick="file")
         self._field(form, "PDF 저장 폴더", self.var_outdir, pick="dir")
 
@@ -721,7 +865,7 @@ class App:
                 for r in self._jigup_rows
                 if r["type"].get().strip() and r["file"].get().strip()]
 
-    def _field(self, parent, label, var, pick=None, hint=None, secret=False):
+    def _field(self, parent, label, var, pick=None, hint=None, secret=False, extra=None):
         r = parent.grid_size()[1]
         lab = tk.Frame(parent, bg=CARD)
         lab.grid(row=r, column=0, sticky="w", padx=(2, 12), pady=3)
@@ -750,6 +894,9 @@ class App:
                 mk("파일", self._pick_files)   # 다중 선택 → ';' 연결
             if pick in ("dir", "both"):
                 mk("폴더", self._pick_dir)
+            if extra:
+                RButton(btns, extra[0], extra[1], kind="mini", bg=CARD, width=70, height=32,
+                        font=(FONT, 9, "bold")).pack(side="left", padx=1)
 
     def _build_option_card(self, parent, expand=False):
         c = self._card(parent, "옵션", expand=expand)
@@ -845,12 +992,6 @@ class App:
             if not var.get().strip():
                 miss.append(label)
 
-        # 조회는 홈택스·위택스 모두 사업자등록번호 기준(이름 매칭 안 함).
-        # 업체명은 '파일명에 업체명 포함' 옵션을 켰을 때만 필요.
-        wetax_out = sel & {"wetax_docs", "wetax_napbu"}
-        hometax_out = sel & {"hometax_docs", "hometax_napbu"}
-        if self.var_incname.get() and (wetax_out or hometax_out):
-            need(self.var_name, "업체명(상호)")
         if "wetax_filing" in sel:
             need(self.var_wt_file, "위택스 특별징수 파일")
         if "hometax_filing" in sel:
@@ -862,6 +1003,19 @@ class App:
                 miss.append("간이지급명세서(종류+파일) 1행 이상")
             if any(bool(t) != bool(f) for t, f in rows):
                 miss.append("간이지급명세서 행 완성(종류·파일 짝 맞추기)")
+        # 칸과 다른 종류의 파일이면 시작을 막는다(위택스 칸에 홈택스 파일을 넣은 일이 있었음).
+        checks = []
+        if "hometax_filing" in sel:
+            checks.append(("hometax", "원천세 칸", self.var_ht_file.get()))
+        if "wetax_filing" in sel:
+            checks.append(("wetax", "위택스 칸", self.var_wt_file.get()))
+        if "jigup_filing" in sel:
+            checks += [("jigup", "간이지급명세서 칸", r["file"].get()) for r in self._jigup_rows]
+        for want, field, raw in checks:
+            for f in raw.split(";"):
+                other = ersfile.wrong_kind(f, want)
+                if other:
+                    miss.append(f"{field}에 {other} 파일이 들어 있음")
         if sel & {"wetax_filing", "hometax_filing", "jigup_filing"}:
             need(self.var_filepw, "파일 비밀번호")
         # 사업자등록번호는 일괄 모드(작업 대장)에선 불필요 — 단일 폴백 시에만 쓰여 필수 아님
@@ -883,7 +1037,9 @@ class App:
 
     # ── 파일 선택 ──
     def _pick_file(self, var):
-        p = filedialog.askopenfilename(title="파일 선택")
+        p = filedialog.askopenfilename(
+            title="파일 선택",
+            initialdir=ERSDATA_DIR if Path(ERSDATA_DIR).is_dir() else None)
         if p:
             var.set(p)
 
@@ -909,7 +1065,7 @@ class App:
             return
 
         inp = Inputs(
-            name_label=self.var_name.get().strip() or "업체",
+            name_label=self._name_label(),
             biz_no="".join(c for c in self.var_bizno.get() if c.isdigit()),
             hometax_convert_file=self.var_ht_file.get().strip(),
             jigup_jobs=self._jigup_jobs(),
@@ -988,7 +1144,8 @@ class App:
                     self.status_var.set(evt.get("text", ""))
                 elif kind == "done":
                     self._busy = False
-                    self.status_var.set("완료 — 다음 업체 입력 후 바로 시작 가능")
+                    self.status_var.set("신고 오류로 중단 — 로그를 확인하세요" if evt.get("stopped")
+                                        else "완료 — 다음 업체 입력 후 바로 시작 가능")
         except queue.Empty:
             pass
         self.root.after(100, self._poll)
