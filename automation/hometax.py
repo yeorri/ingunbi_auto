@@ -1475,6 +1475,76 @@ async def _click_text_in_frames(window, text: str) -> bool:
     return False
 
 
+# '납부세액이 없습니다' 알림 찾기/닫기 — 납부서 목록 창 자체도 표 제목에 '납부세액'이 있어서
+# 단어 하나로 찾으면 목록 창을 알림으로 착각한다. 문장(공백 제거) + 짧은 창(알림)으로 좁히고,
+# 위에 뜬 창(DOM 뒤쪽)부터 본다.
+_NONE_ALERT_JS = """(act) => {
+    const vis = el => { const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0; };
+    const wins = [...document.querySelectorAll('.w2window')].filter(vis).reverse();
+    for (const w of wins) {
+        const t = (w.innerText || '').replace(/\\s+/g, '');
+        if (!t.includes('납부세액이없') || t.length > 200) continue;
+        if (act !== 'click') return 'open';
+        for (const el of w.querySelectorAll('a, button, input[type=button], input[type=submit]')) {
+            if (!vis(el)) continue;
+            const b = ((el.innerText || el.value || '') + '').trim();
+            if (b !== '확인') continue;
+            for (const ev of ['mousedown', 'mouseup'])
+                el.dispatchEvent(new MouseEvent(ev, {bubbles: true}));
+            el.click();
+            return 'clicked';
+        }
+        return 'no-button';
+    }
+    return '';
+}"""
+
+
+async def _none_alert(page, act: str = "") -> str:
+    for frame in page.frames:
+        try:
+            r = await frame.evaluate(_NONE_ALERT_JS, act)
+        except Exception:
+            continue
+        if r:
+            return r
+    return ""
+
+
+async def _close_none_alert(page, log=print) -> bool:
+    """떠 있는 '납부세액이 없습니다' 알림을 닫고, 실제로 사라졌는지 확인한다.
+
+    JS 클릭 → (안 닫히면) Playwright 강제 클릭 → Enter 순서. 끝까지 안 닫히면 False —
+    알림이 남아 있으면 다음 [출력]이 막히고 같은 알림을 또 '세액 없음'으로 오인하게 된다.
+    """
+    for attempt in range(3):
+        if not await _none_alert(page):
+            return True
+        if attempt == 0:
+            await _none_alert(page, "click")
+        elif attempt == 1:
+            for frame in page.frames:
+                try:
+                    box = frame.locator(".w2window").filter(
+                        has_text=re.compile(r"납부세액이\s*없")).last
+                    await box.get_by_text("확인", exact=True).last.click(force=True, timeout=2000)
+                    break
+                except Exception:
+                    continue
+        else:
+            try:
+                await page.keyboard.press("Enter")
+            except Exception:
+                pass
+        for _ in range(8):
+            await page.wait_for_timeout(250)
+            if not await _none_alert(page):
+                return True
+    log("[!] (홈택스) '납부세액이 없습니다' 알림이 닫히지 않음")
+    return False
+
+
 async def print_napbu(ctx, page, pdf_dir, label: str = "", output_mode: str = "pdf",
                       include_name: bool = False, log=print, due_override: str = "") -> dict:
     """신고내역 모달의 납부서 [보기] → '납부서 목록' 모달 → 행별 [출력] → PDF저장/출력.
@@ -1561,7 +1631,15 @@ async def print_napbu(ctx, page, pdf_dir, label: str = "", output_mode: str = "p
 
     for k, b in enumerate(btns):
         tag = b["label"] or (f"{k + 1}" if len(btns) > 1 else "")
+        name_k = tag or str(k + 1)
         win = None
+        # 앞 행의 알림이 남아 있으면 이 [출력]은 눌리지도 않는다 → 먼저 닫고, 못 닫으면
+        # 남은 행 전부 실패 처리(세액 없음으로 넘기면 납부서가 빠진 걸 모른다).
+        if not await _close_none_alert(page, log):
+            for j in range(k, len(btns)):
+                result["failed"].append(f"납부서({btns[j]['label'] or j + 1})")
+            log("[!] (홈택스) 알림이 남아 나머지 납부서를 못 눌렀습니다 — 다시 실행하면 재시도")
+            break
         try:
             try:
                 async with ctx.expect_page(timeout=5000) as info:
@@ -1570,12 +1648,22 @@ async def print_napbu(ctx, page, pdf_dir, label: str = "", output_mode: str = "p
             except Exception:
                 win = None
             if win is None:
-                # 새 창 없음 → '납부세액이 없습니다.' 알림인지 확인
-                if await _click_modal_confirm(page, must_contain="납부세액", log=log, timeout=4.0):
-                    log(f"[i] (홈택스) 납부서({tag or k + 1}) 납부세액 없음 — 건너뜀")
+                # 새 창 없음 → 이번 클릭으로 '납부세액이 없습니다.' 알림이 떴는지 확인
+                seen = False
+                for _ in range(16):   # 최대 약 4초
+                    if await _none_alert(page):
+                        seen = True
+                        break
+                    await page.wait_for_timeout(250)
+                if seen:
+                    if await _close_none_alert(page, log):
+                        log(f"[i] (홈택스) 납부서({name_k}) 납부세액 없음 — 건너뜀")
+                    else:
+                        # 세액 없음은 맞지만 알림이 안 닫힘 — 다음 행 시작 때 다시 시도/실패 처리
+                        log(f"[i] (홈택스) 납부서({name_k}) 납부세액 없음")
                     continue
-                log(f"[!] (홈택스) 납부서({tag or k + 1}) 출력 반응 없음")
-                result["failed"].append(f"납부서{k + 1}")
+                log(f"[!] (홈택스) 납부서({name_k}) 출력 반응 없음")
+                result["failed"].append(f"납부서({name_k})")
                 continue
             sc = await _clipreport_scope(win)
             # 납부기한: ①사용자 입력(형식 그대로 파일명에 사용 — 표기 취향 존중)
