@@ -62,9 +62,25 @@ def file_kind(path) -> str:
         return "hometax"
     if re.fullmatch(r"\d{8}A\d+\.\d+", name, re.I):
         return "wetax"
-    if re.fullmatch(r"SF\d+\.\d+", name, re.I):
+    if _JIGUP_RE.fullmatch(name):
         return "jigup"
     return ""
+
+
+# 간이지급명세서 파일 이름 앞 두 글자 → 홈택스 '명세서 종류' 드롭다운 표기 (2026-12 실파일로 확인).
+# 사무소 사업자번호 뒤 7자리 + .433 은 같고 앞 글자만 다르다. 확인된 것만 넣는다 —
+# 모르는 접두어는 종류를 비워 두고 사람이 고르게 한다(잘못된 종류로 제출되면 안 되므로).
+JIGUP_PREFIX = {
+    "SF": "간이지급명세서(거주자의 사업소득)",
+    "SE": "간이지급명세서(거주자의 기타소득)",
+}
+_JIGUP_RE = re.compile(r"(?:%s)\d+\.\d+" % "|".join(JIGUP_PREFIX), re.I)
+
+
+def jigup_type_for(path) -> str:
+    """간이지급명세서 파일명으로 알 수 있는 종류(드롭다운 표기). 모르면 ''."""
+    name = Path(str(path or "").strip()).name
+    return JIGUP_PREFIX.get(name[:2].upper(), "") if _JIGUP_RE.fullmatch(name) else ""
 
 
 def wrong_kind(path, want: str) -> str:
@@ -76,7 +92,7 @@ def wrong_kind(path, want: str) -> str:
 def find_today_files(folder, today: date | None = None) -> dict[str, list[Path]]:
     """폴더에서 오늘 만든 세무사랑 변환파일을 종류별로 찾는다.
 
-    원천세·위택스는 파일명 앞의 날짜로, 날짜가 없는 간이지급명세서는 수정일로 오늘 것만 고른다.
+    원천세·위택스는 파일명 앞의 날짜로, 날짜가 없는 간이지급명세서(SF 사업·SE 기타)는 수정일로 오늘 것만 고른다.
     고른 파일이 그대로 제출되므로 지난 파일과 양도세 파일은 후보에 넣지 않는다.
     원천세는 같은 번호의 .enc와 평문이 함께 있으면 .enc 하나로 센다.
     """
@@ -93,7 +109,7 @@ def find_today_files(folder, today: date | None = None) -> dict[str, list[Path]]
             found["hometax"].append(p)
         elif re.fullmatch(rf"{day}A\d+\.\d+", p.name, re.I):
             found["wetax"].append(p)
-        elif re.fullmatch(r"SF\d+\.\d+", p.name, re.I) \
+        elif _JIGUP_RE.fullmatch(p.name) \
                 and date.fromtimestamp(p.stat().st_mtime) == today:
             found["jigup"].append(p)
     encrypted = {p.with_suffix("") for p in found["hometax"] if p.suffix.lower() == ".enc"}

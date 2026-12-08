@@ -352,8 +352,10 @@ class App:
                 self._add_jigup_row()
             self._jigup_rows[i]["file"].set(str(f))
         if found["jigup"]:
-            self._append_log(f"[i] 간이지급명세서 {len(found['jigup'])}개: "
-                             f"{[f.name for f in found['jigup']]} — 종류를 골라주세요")
+            # 파일 칸을 채우면 on_file 트레이스가 이름(SF/SE)으로 종류를 맞춘다
+            desc = [f"{f.name} → {ersfile.jigup_type_for(f) or '종류 직접 선택'}"
+                    for f in found["jigup"]]
+            self._append_log(f"[i] 간이지급명세서 {len(found['jigup'])}개: {desc}")
         else:
             self._append_log("[!] 간이지급명세서: 오늘 만든 파일 없음")
         self._refresh_validation()
@@ -855,8 +857,15 @@ class App:
                 font=(FONT, 9, "bold")).pack(side="left", padx=(4, 0))
 
         self._jigup_rows.append(entry)
+
+        def on_file(*_a):
+            # 파일 이름으로 종류를 알 수 있으면(SF 사업·SE 기타) 드롭다운을 맞춰 둔다
+            known = ersfile.jigup_type_for(fvar.get())
+            if known and tvar.get() != known:
+                tvar.set(known)
+            self._refresh_validation()
         tvar.trace_add("write", lambda *a: self._refresh_validation())
-        fvar.trace_add("write", lambda *a: self._refresh_validation())
+        fvar.trace_add("write", on_file)
         self._refresh_validation()
 
     def _jigup_jobs(self) -> list[tuple[str, str]]:
@@ -1003,6 +1012,11 @@ class App:
                 miss.append("간이지급명세서(종류+파일) 1행 이상")
             if any(bool(t) != bool(f) for t, f in rows):
                 miss.append("간이지급명세서 행 완성(종류·파일 짝 맞추기)")
+            # 파일 이름이 말하는 종류와 고른 종류가 다르면 막는다(다른 종류로 제출되면 정정 신고 필요)
+            for t, f in rows:
+                known = ersfile.jigup_type_for(f)
+                if t and known and t != known:
+                    miss.append(f"간이지급명세서 {Path(f).name}은 '{known}' 파일인데 '{t}'가 선택됨")
         # 칸과 다른 종류의 파일이면 시작을 막는다(위택스 칸에 홈택스 파일을 넣은 일이 있었음).
         checks = []
         if "hometax_filing" in sel:

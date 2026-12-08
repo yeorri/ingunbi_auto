@@ -65,6 +65,11 @@ async def run(ctx, inp: Inputs, emit, stop_check=None) -> PhaseResult:
             res.reason = f"간이지급명세서 칸에 {other} 파일이 들어 있음: {Path(f).name}"
             log(f"[!] {res.reason}")
             return res
+        known = ersfile.jigup_type_for(f)
+        if known and known != label:
+            res.reason = f"{Path(f).name}은 '{known}' 파일인데 '{label}'로 선택됨 — 종류 확인"
+            log(f"[!] {res.reason}")
+            return res
         jobs.append((f, label))
     if not jobs:
         res.reason = "간이지급명세서 (종류, 파일) 미입력"
